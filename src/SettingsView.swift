@@ -6,12 +6,18 @@ struct SettingsView: View {
     var onAdd: (Provider) -> Void
     var onDisplay: () -> Void = {}
     @State private var atLogin = Agent.installed
+    @State private var drag: RowDrag?
 
     var body: some View {
         Form {
-            Section("Accounts") {
-                ForEach(store.accounts) { a in
-                    AccountRow(store: store, account: a)
+            Section {
+                VStack(spacing: 0) {
+                    ForEach(store.accounts) { a in
+                        AccountRow(store: store, account: a)
+                            .overlay(alignment: .bottom) { if a.id != store.accounts.last?.id, drag == nil { Divider() } }
+                            .modifier(Reorder(drag: $drag, id: a.id, ids: store.accounts.map(\.id), pitch: AccountRow.height,
+                                              lift: Color(nsColor: .unemphasizedSelectedContentBackgroundColor), inset: -7) { store.move(a.id, onto: $0) })
+                    }
                 }
                 HStack {
                     Button("Add Claude Account…") { onAdd(.claude) }
@@ -19,6 +25,11 @@ struct SettingsView: View {
                     Button("Add OpenRouter Key…") { onAdd(.openrouter) }
                     Spacer()
                 }
+            } header: {
+                Text("Accounts")
+            } footer: {
+                Text("Drag to reorder. Right-click an account to add it to a tool or remove it from one. An unchecked account is disabled: Brim stops checking and showing it, and tools keep their logins.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section {
@@ -90,34 +101,54 @@ struct AccountRow: View {
     @ObservedObject var store: Store
     let account: Account
     @State private var label = ""
+    @State private var editing = false
+    @FocusState private var focused: Bool
+
+    static let height: CGFloat = 46
 
     var body: some View {
         HStack(spacing: 10) {
-            Toggle("Show \(account.label)", isOn: Binding(get: { !account.isHidden },
-                                                          set: { $0 ? store.restore(account.id) : store.hide(account.id) }))
+            Image(systemName: "line.3.horizontal").font(.system(size: 10, weight: .medium)).foregroundStyle(.tertiary)
+            Toggle("Enable \(account.label)", isOn: Binding(get: { !account.isHidden }, set: { store.setEnabled(account.id, $0) }))
                 .toggleStyle(.checkbox).labelsHidden()
-                .help(account.isHidden ? "Hidden from the notch. Check to show \(account.label) again." : "Shown in the notch. Uncheck to hide \(account.label) until checked again.")
+                .help(account.isHidden ? "Enable \(account.label)" : "Disable \(account.label)")
             Group {
                 Mark(provider: account.provider, tint: .primary).frame(width: 14, height: 14)
                 VStack(alignment: .leading, spacing: 1) {
-                    TextField("", text: $label, prompt: Text("Name"))
-                        .labelsHidden().textFieldStyle(.plain).fontWeight(.medium)
-                        .onSubmit(commit)
-                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if editing {
+                        TextField("", text: $label, prompt: Text("Name"))
+                            .labelsHidden().textFieldStyle(.plain).fontWeight(.medium)
+                            .focused($focused)
+                            .onSubmit(commit)
+                            .onExitCommand { editing = false }
+                            .onChange(of: focused) { _, on in if !on { commit() } }
+                            .onAppear { focused = true }
+                    } else {
+                        Text(account.label).fontWeight(.medium).lineLimit(1)
+                            .onTapGesture(perform: rename)
+                            .help("Click to rename")
+                    }
+                    if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                 }
             }
             .opacity(account.isHidden ? 0.5 : 1)
             Spacer()
-            if !(account.isHidden && Store.discovered(account)) {
+            if !Store.discovered(account) {
                 Button { store.remove(account.id) } label: {
                     Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("Remove")
+                .help("Remove \(account.label)")
             }
         }
-        .onAppear { label = account.label }
-        .onChange(of: account.label) { _, new in label = new }
+        .frame(height: Self.height)
+        .contentShape(Rectangle())
+        .contextMenu { AccountMenu(store: store, account: account, list: store.accounts, onRename: rename) }
+    }
+
+    private func rename() {
+        label = account.label
+        editing = true
     }
 
     private var detail: String {
@@ -125,9 +156,10 @@ struct AccountRow: View {
     }
 
     private func commit() {
+        guard editing else { return }
+        editing = false
         let l = label.trimmingCharacters(in: .whitespaces)
-        guard !l.isEmpty else { label = account.label; return }
-        store.rename(account.id, to: l)
+        if !l.isEmpty { store.rename(account.id, to: l) }
     }
 }
 

@@ -22,6 +22,8 @@ enum Tool: String, Codable, CaseIterable {
         }
     }
 
+    var multi: Bool { self == .hermes || self == .omp }
+
     var installed: Bool {
         let fm = FileManager.default
         switch self {

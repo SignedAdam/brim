@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+- OMP and Hermes hold several accounts at once. Click their icon on an account's row to add that account next to the ones they already have, and click it again to take just that account out; its login is parked, so adding it back needs no new sign-in. In Hermes the accounts become `ANTHROPIC_TOKEN`, `ANTHROPIC_TOKEN_2` and so on in every home, which Hermes pools: it moves to the next account when one hits a limit. Claude Code and Codex still hold one account, so a click there switches them.
+- `brim switch <account> omp` and `hermes` add the account instead of replacing the one there. `brim signout <account> hermes|omp|all` takes it out.
+- Drag accounts into the order you want, in the notch and in Settings. Right-click has Move Up and Move Down in both.
+- Disable an account with the power button on its row in the notch, by right-click in the notch or Settings, or with its checkbox in Settings. Enable it again from the notch's + menu or Settings. `brim disable` and `brim enable` do the same; `brim hide` and `brim show` still work.
+- Right-click an account in the notch or Settings to add it to a tool or remove it from one.
+- "1 reset" next to an account's name is no longer cut off. The open notch is a little wider, and a long account name shortens instead.
+- Two ChatGPT accounts with the same email, such as a personal and a Business plan, both stay in OMP.
+- Brim sees OMP's accounts when OMP isn't running. Before, once every OMP had quit, its accounts disappeared from Brim and adding one failed with "can't read agent.db".
+
 ## 0.6.0
 
 - "Sign in again" on an account whose login expired is now a link: click it to sign in as that account in the browser. Brim keeps the account's label and settings, and refuses a sign-in as a different account. Adding an account that Brim already tracks also refreshes its login instead of failing with "already tracked".

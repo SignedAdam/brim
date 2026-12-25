@@ -4,16 +4,58 @@ enum Switcher {
     static let installMargin: TimeInterval = 15 * 60
 
     static func run(_ tool: Tool, to a: Account, open: Bool = true, onHandOver: () async -> Void = {}) async throws -> String {
+        let line = tool.multi ? "\(tool.name): added \(a.label)" : "\(tool.name) → \(a.label)"
         do {
-            try await perform(tool, to: a, open: open, onHandOver: onHandOver)
+            try await perform(tool, to: a, line: line, open: open, onHandOver: onHandOver)
         } catch {
-            Events.record(.switched, "\(tool.name) → \(a.label)", failure: error, account: a, tool: tool)
+            Events.record(.switched, line, failure: error, account: a, tool: tool)
             throw error
         }
-        return "\(tool.name) → \(a.label)"
+        return line
     }
 
-    private static func perform(_ tool: Tool, to a: Account, open: Bool, onHandOver: () async -> Void) async throws {
+    static func remove(_ tool: Tool, _ a: Account) async throws -> String {
+        let line = "\(tool.name): removed \(a.label)"
+        do {
+            guard let key = a.key else { throw ProviderError.other("\(a.label) has no account id yet") }
+            try await Vault.locked { v in
+                let out = try Tools.remove(tool, key, minted: v.minted)
+                guard !out.isEmpty else { throw ProviderError.other("\(tool.name) doesn't hold \(a.label)") }
+                stash(out, in: &v)
+                do { try v.save() } catch {
+                    throw ProviderError.other("\(tool.name) let go of \(a.label), but its login couldn't be parked (\(error))")
+                }
+            }
+            Events.record(.switched, line, account: a, tool: tool)
+        } catch {
+            Events.record(.switched, line, failure: error, account: a, tool: tool)
+            throw error
+        }
+        return line
+    }
+
+    static func holds(_ tool: Tool, _ key: String, _ current: [Holding]) -> Bool {
+        let mine = current.filter { $0.account == key && $0.live }
+        switch tool {
+        case .claudeCode, .codex: return !mine.isEmpty && mine.count == current.count
+        case .hermes: return !mine.isEmpty && Set(mine.map(\.location)) == Set(current.map(\.location))
+        case .omp: return !mine.isEmpty
+        }
+    }
+
+    static func shared(_ tool: Tool, _ key: String, _ current: [Holding]) -> Family? {
+        tool == .hermes ? current.first { $0.account == key && $0.live }?.family : nil
+    }
+
+    static func stash(_ out: [Holding], in v: inout Vault) {
+        var seen = Set<String>()
+        for h in out where h.live {
+            guard let k = h.account, seen.insert(h.family.fingerprint).inserted else { continue }
+            v.put(Slot(account: k, tool: h.tool, family: h.family, parkedAt: Date()))
+        }
+    }
+
+    private static func perform(_ tool: Tool, to a: Account, line: String, open: Bool, onHandOver: () async -> Void) async throws {
         let p = a.provider
         guard let key = a.key else { throw ProviderError.other("\(a.label) has no account id yet") }
         guard tool.providers.contains(p) else { throw ProviderError.other("\(tool.name) doesn't take \(p.name) accounts") }
@@ -21,13 +63,13 @@ enum Switcher {
         let longLived = tool == .hermes
         let v = try Vault.read()
         let current = Tools.read(tool, p, minted: v.minted)
-        if !current.isEmpty, current.allSatisfy({ $0.account == key && $0.dead == nil }) { return }
-        let was = current.first { $0.dead == nil }.map { h in
+        if holds(tool, key, current) { return }
+        let was = tool.multi ? nil : current.first { $0.dead == nil }.map { h in
             Accounts.load().first { $0.key != nil && $0.key == h.account }?.label ?? h.family.email ?? "an unknown account"
         }
 
-        var fresh: Family?
-        if !usable(v.slot(key, tool), Date()) {
+        var fresh = shared(tool, key, current)
+        if fresh == nil, !usable(v.slot(key, tool), Date()) {
             if !longLived, let o = ownFamily(a) {
                 fresh = try await refresh(o)
                 await onHandOver()
@@ -77,22 +119,18 @@ enum Switcher {
 
             let out: [Holding]
             do {
-                out = try Tools.install(tool, f, profile: profile, minted: v.minted)
+                out = try Tools.install(tool, f, for: key, profile: profile, minted: v.minted)
             } catch {
                 putBack(f)
                 throw error
             }
 
-            var seen = Set<String>()
-            for h in out where h.dead == nil && !h.family.gone(Date()) && h.family.access != f.access {
-                guard let k = h.account, seen.insert(h.family.fingerprint).inserted else { continue }
-                v.put(Slot(account: k, tool: tool, family: h.family, parkedAt: Date()))
-            }
+            stash(out.filter { $0.family.access != f.access }, in: &v)
             if longLived { v.minted[Secret.fingerprint(f.access)] = Minted(account: key, expiresAt: f.expiresAt) }
             do { try v.save() } catch {
                 throw ProviderError.other("\(tool.name) switched, but its previous login couldn't be parked (\(error))")
             }
-            Events.record(.switched, "\(tool.name) → \(a.label)", account: a, tool: tool, from: was)
+            Events.record(.switched, line, account: a, tool: tool, from: was)
         }
     }
 
@@ -151,8 +189,7 @@ enum Switcher {
         guard let key = a.key, tool.providers.contains(a.provider) else { return false }
         let v = Vault.load()
         let current = Tools.read(tool, a.provider, minted: v.minted)
-        if !current.isEmpty, current.allSatisfy({ $0.account == key && $0.dead == nil }) { return false }
-        if usable(v.slot(key, tool), now) { return false }
+        if holds(tool, key, current) || shared(tool, key, current) != nil || usable(v.slot(key, tool), now) { return false }
         return tool == .hermes || ownFamily(a) == nil
     }
 

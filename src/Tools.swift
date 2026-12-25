@@ -7,6 +7,8 @@ struct Holding: Equatable {
     var family: Family
     var dead: String?
     var account: String?
+
+    var live: Bool { dead == nil && !family.gone(Date()) }
 }
 
 enum ClaudeCode {
@@ -158,77 +160,132 @@ enum CodexCLI {
 }
 
 enum Hermes {
-    static func homes() -> [(name: String, url: URL)] {
-        let root = Paths.hermesRoot
-        var out = [(name: "default", url: root)]
-        let profiles = root.appendingPathComponent("profiles")
-        for n in ((try? FileManager.default.contentsOfDirectory(atPath: profiles.path)) ?? []).sorted() where !n.hasPrefix(".") {
-            var dir: ObjCBool = false
-            let u = profiles.appendingPathComponent(n)
-            if FileManager.default.fileExists(atPath: u.path, isDirectory: &dir), dir.boolValue { out.append((n, u)) }
+    struct Home {
+        var name: String
+        var env: URL
+        var data: Data
+        var text: String
+
+        var tokens: [String] { Hermes.tokens(text) }
+
+        var vacated: Bool {
+            let set = text.components(separatedBy: "\n").compactMap(assignment)
+            return set.contains { $0.key == "ANTHROPIC_TOKEN" } && !set.contains { $0.key == "ANTHROPIC_API_KEY" && !$0.value.isEmpty }
         }
-        return out
+    }
+
+    static func homes() -> [Home] {
+        let root = Paths.hermesRoot
+        let profiles = root.appendingPathComponent("profiles")
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: profiles.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted()
+        return ([("default", root)] + names.map { ($0, profiles.appendingPathComponent($0)) }).compactMap { name, dir in
+            let env = dir.appendingPathComponent(".env")
+            guard let data = try? Data(contentsOf: env), let text = String(data: data, encoding: .utf8) else { return nil }
+            return Home(name: name, env: env, data: data, text: text)
+        }
     }
 
     static func read(minted: [String: Minted]) -> [Holding] {
-        var out: [Holding] = []
-        for h in homes() {
-            if let text = try? String(contentsOf: h.url.appendingPathComponent(".env"), encoding: .utf8), let tok = envToken(text) {
-                let m = minted[Secret.fingerprint(tok)]
-                out.append(Holding(tool: .hermes, provider: .claude, location: h.name,
-                                   family: Family(provider: .claude, access: tok, expiresAt: m?.expiresAt), account: m?.account))
-            }
-        }
-        return out
+        homes().flatMap { h in h.tokens.map { holding($0, in: h.name, minted) } }
     }
 
-    static func envLine(_ line: String) -> (prefix: String, quote: String, value: String)? {
+    static func holding(_ token: String, in home: String, _ minted: [String: Minted]) -> Holding {
+        let m = minted[Secret.fingerprint(token)]
+        return Holding(tool: .hermes, provider: .claude, location: home,
+                       family: Family(provider: .claude, access: token, expiresAt: m?.expiresAt), account: m?.account)
+    }
+
+    static func assignment(_ line: String) -> (prefix: String, key: String, quote: String, value: String)? {
         var s = Substring(line)
+        if s.hasSuffix("\r") { s = s.dropLast() }
         var prefix = String(s.prefix { $0 == " " || $0 == "\t" })
         s = s.dropFirst(prefix.count)
         if s.hasPrefix("export ") { prefix += "export "; s = s.dropFirst(7) }
-        guard s.hasPrefix("ANTHROPIC_TOKEN=") else { return nil }
-        var v = String(s.dropFirst("ANTHROPIC_TOKEN=".count)).trimmingCharacters(in: .whitespaces)
+        guard let eq = s.firstIndex(of: "=") else { return nil }
+        var v = s[s.index(after: eq)...].trimmingCharacters(in: .whitespaces)
         var quote = ""
         if v.count >= 2, let q = v.first, q == "\"" || q == "'", v.last == q { quote = String(q); v = String(v.dropFirst().dropLast()) }
-        return (prefix, quote, v)
+        return (prefix, String(s[..<eq]), quote, v)
     }
 
-    static func envToken(_ text: String) -> String? {
-        text.components(separatedBy: "\n").lazy.compactMap { envLine($0.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))) }
-            .first { !$0.value.isEmpty }?.value
+    static func name(_ slot: Int) -> String { slot == 0 ? "ANTHROPIC_TOKEN" : "ANTHROPIC_TOKEN_\(slot + 1)" }
+
+    static func slot(_ key: String) -> Int? {
+        guard key.hasPrefix("ANTHROPIC_TOKEN") else { return nil }
+        let i = key == name(0) ? 0 : (Int(key.dropFirst("ANTHROPIC_TOKEN_".count)) ?? 0) - 1
+        return i >= 0 && name(i) == key ? i : nil
     }
 
-    static func rewrite(_ text: String, token: String) -> String? {
+    static func tokens(_ text: String) -> [String] {
+        var found: [Int: String] = [:]
+        for l in text.components(separatedBy: "\n").compactMap(assignment) where !l.value.isEmpty {
+            if let i = slot(l.key), found[i] == nil { found[i] = l.value }
+        }
+        var out = found[0].map { [$0] } ?? []
+        var i = 1
+        while let t = found[i] { out.append(t); i += 1 }
+        return out
+    }
+
+    static func rewrite(_ text: String, tokens: [String]) -> String {
         var lines = text.components(separatedBy: "\n")
-        var hit = false
+        var missing = Set(tokens.indices)
+        var last = lines.count - 1
         for i in lines.indices {
-            let cr = lines[i].hasSuffix("\r")
-            guard let l = envLine(cr ? String(lines[i].dropLast()) : lines[i]), !l.value.isEmpty else { continue }
-            lines[i] = "\(l.prefix)ANTHROPIC_TOKEN=\(l.quote)\(token)\(l.quote)\(cr ? "\r" : "")"
-            hit = true
+            guard let l = assignment(lines[i]), let s = slot(l.key) else { continue }
+            let v = s < tokens.count ? tokens[s] : ""
+            lines[i] = "\(l.prefix)\(l.key)=\(l.quote)\(v)\(l.quote)\(lines[i].hasSuffix("\r") ? "\r" : "")"
+            missing.remove(s)
+            last = i
         }
-        return hit ? lines.joined(separator: "\n") : nil
+        let cr = lines[last].hasSuffix("\r") ? "\r" : ""
+        lines.insert(contentsOf: missing.sorted().map { "\(name($0))=\(tokens[$0])\(cr)" }, at: last + 1)
+        return lines.joined(separator: "\n")
     }
 
-    static func installToken(_ f: Family, minted: [String: Minted]) throws -> [Holding] {
-        let old = read(minted: minted).filter { $0.provider == .claude }
-        let targets = homes().compactMap { h -> (name: String, url: URL, data: Data, new: Data)? in
-            let u = h.url.appendingPathComponent(".env")
-            guard let data = try? Data(contentsOf: u), let text = String(data: data, encoding: .utf8),
-                  let new = rewrite(text, token: f.access) else { return nil }
-            return (h.name, u, data, Data(new.utf8))
-        }
-        guard !targets.isEmpty else { throw ProviderError.other("no Hermes home sets ANTHROPIC_TOKEN") }
-        for t in targets { try Backup.save("hermes-\(t.name)-env", t.data) }
-        var done: [(URL, Data)] = []
+    static func edit(_ change: ([Home]) throws -> [(home: Home, tokens: [String])]) throws {
+        let locks = try homes().map { try FileLock($0.env.resolvingSymlinksInPath().appendingPathExtension("lock"), timeout: 10) }
+        defer { locks.forEach { $0.release() } }
+        let edits = try change(homes()).filter { $0.tokens != $0.home.tokens }
+        for e in edits { try Backup.save("hermes-\(e.home.name)-env", e.home.data) }
+        var done: [Home] = []
         do {
-            for t in targets { try Files.write(t.new, to: t.url); done.append((t.url, t.data)) }
+            for e in edits {
+                try Files.write(Data(rewrite(e.home.text, tokens: e.tokens).utf8), to: e.home.env)
+                done.append(e.home)
+            }
         } catch {
-            for (u, d) in done.reversed() { try? Files.write(d, to: u) }
+            for h in done.reversed() { try? Files.write(h.data, to: h.env) }
             throw error
         }
-        return old
+    }
+
+    static func install(_ f: Family, for account: String, minted: [String: Minted]) throws {
+        try edit { homes in
+            var into = homes.filter { !$0.tokens.isEmpty }
+            if into.isEmpty { into = homes.filter(\.vacated) }
+            guard !into.isEmpty else { throw ProviderError.other("no Hermes home sets ANTHROPIC_TOKEN") }
+            return into.map { h in
+                let mine = { (t: String) in minted[Secret.fingerprint(t)]?.account == account }
+                var t = h.tokens
+                let at = t.firstIndex(where: mine) ?? t.count
+                t.removeAll(where: mine)
+                t.insert(f.access, at: at)
+                return (h, t)
+            }
+        }
+    }
+
+    static func remove(_ account: String, minted: [String: Minted]) throws -> [Holding] {
+        var out: [Holding] = []
+        try edit { homes in
+            homes.map { h in
+                let held = h.tokens.map { holding($0, in: h.name, minted) }
+                out += held.filter { $0.account == account }
+                return (h, held.filter { $0.account != account }.map(\.family.access))
+            }
+        }
+        return out
     }
 }
 
@@ -237,7 +294,7 @@ enum OMP {
 
     static func query(_ sql: String) -> [[String: Any]]? {
         guard FileManager.default.fileExists(atPath: Paths.ompDB.path) else { return nil }
-        let r = Shell.exec("/usr/bin/sqlite3", ["-readonly", "-json", Paths.ompDB.path, sql])
+        let r = Shell.exec("/usr/bin/sqlite3", ["-cmd", ".timeout 2000", "-json", Paths.ompDB.path, sql])
         guard r.status == 0 else { return nil }
         if r.out.isEmpty { return [] }
         return (try? JSONSerialization.jsonObject(with: Data(r.out.utf8))) as? [[String: Any]]
@@ -249,8 +306,8 @@ enum OMP {
     }
 
     static func holding(_ row: [String: Any]) -> Holding? {
-        guard let d = Files.object((row["data"] as? String).map { Data($0.utf8) }), let at = d["access"] as? String else { return nil }
-        let p: Provider = row["provider"] as? String == "anthropic" ? .claude : .codex
+        guard let p = Provider.allCases.first(where: { $0 != .openrouter && provider($0) == row["provider"] as? String }),
+              let d = Files.object((row["data"] as? String).map { Data($0.utf8) }), let at = d["access"] as? String else { return nil }
         var f = p == .codex
             ? Family.codex(access: at, refresh: d["refresh"] as? String, idToken: nil, accountId: d["accountId"] as? String)
             : Family(provider: .claude, access: at, refresh: d["refresh"] as? String, accountId: d["accountId"] as? String)
@@ -264,23 +321,33 @@ enum OMP {
     }
 
     static func install(_ f: Family) throws -> [Holding] {
-        let pid = provider(f.provider)
-        guard let all = query("SELECT * FROM auth_credentials") else { throw ProviderError.other("can't read \(Paths.ompDB.path)") }
-        try Backup.save("omp-auth_credentials", try Files.json(all))
-
-        var data: [String: Any] = ["access": f.access, "refresh": f.refresh ?? "", "expires": Stamp.ms(f.expiresAt)]
+        let pid = quoted(provider(f.provider))
+        let org = f.provider == .codex ? f.accountId : f.orgId
+        var data: [String: Any] = ["access": f.access, "refresh": f.refresh ?? "", "expires": Stamp.ms(f.expiresAt),
+                                   "authorizedAt": Stamp.ms(Date())]
         data["email"] = f.email
         data["accountId"] = f.accountId
-        if f.provider == .claude {
-            data["orgId"] = f.orgId
-            data["orgName"] = f.orgName
-            data["authorizedAt"] = Stamp.ms(Date())
-        }
+        data["orgId"] = org
+        data["orgName"] = f.orgName
         let email = f.email.map { "email:\($0.trimmingCharacters(in: .whitespaces).lowercased())" }
-        let identity = f.provider == .claude ? [email, f.orgId.map { "org:\($0)" }].compactMap { $0 }.joined(separator: "|") : email
+        let identity = [email, org.map { "org:\($0)" }].compactMap { $0 }.joined(separator: "|")
         let json = String(data: try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys, .withoutEscapingSlashes]), encoding: .utf8)!
-        func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "''") + "'" }
-        let live = "SELECT id FROM auth_credentials WHERE provider = \(q(pid)) AND disabled_cause IS NULL"
+        return try replace(f.key, with: """
+        UPDATE auth_credentials SET disabled_cause = 'replaced by oauth login' WHERE provider = \(pid) AND credential_type = 'api_key' AND disabled_cause IS NULL;
+        INSERT INTO auth_credentials (provider, credential_type, data, identity_key) VALUES (\(pid), 'oauth', \(quoted(json)), \(identity.isEmpty ? "NULL" : quoted(identity)));
+        """)
+    }
+
+    static func remove(_ account: String) throws -> [Holding] { try replace(account, with: "") }
+
+    static func quoted(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "''") + "'" }
+
+    private static func replace(_ account: String?, with insert: String) throws -> [Holding] {
+        guard let all = query("SELECT * FROM auth_credentials") else { throw ProviderError.other("can't read \(Paths.ompDB.path)") }
+        let ids = all.filter { r in account != nil && holding(r)?.account == account }
+            .compactMap { ($0["id"] as? NSNumber)?.stringValue }.joined(separator: ", ")
+        if ids.isEmpty, insert.isEmpty { return [] }
+        try Backup.save("omp-auth_credentials", try Files.json(all))
 
         for _ in 0..<40 {
             let sql = """
@@ -289,10 +356,10 @@ enum OMP {
             .mode json
             BEGIN IMMEDIATE;
             CREATE TEMP TABLE brim_lease_check (leased INTEGER CHECK (leased = 0));
-            INSERT INTO brim_lease_check SELECT count(*) FROM auth_credential_refresh_leases WHERE expires_at_ms > \(Stamp.ms(Date())) AND credential_id IN (\(live));
-            SELECT id, provider, data, disabled_cause FROM auth_credentials WHERE id IN (\(live)) ORDER BY id;
-            DELETE FROM auth_credentials WHERE id IN (\(live));
-            INSERT INTO auth_credentials (provider, credential_type, data, identity_key) VALUES (\(q(pid)), 'oauth', \(q(json)), \(identity.map { $0.isEmpty ? "NULL" : q($0) } ?? "NULL"));
+            INSERT INTO brim_lease_check SELECT count(*) FROM auth_credential_refresh_leases WHERE expires_at_ms > \(Stamp.ms(Date())) AND credential_id IN (\(ids));
+            SELECT id, provider, data, disabled_cause FROM auth_credentials WHERE id IN (\(ids)) ORDER BY id;
+            DELETE FROM auth_credentials WHERE id IN (\(ids));
+            \(insert)
             COMMIT;
             """
             let r = Shell.exec("/usr/bin/sqlite3", [Paths.ompDB.path], stdin: sql)
@@ -326,12 +393,20 @@ enum Tools {
         }
     }
 
-    static func install(_ t: Tool, _ f: Family, profile: [String: Any]?, minted: [String: Minted]) throws -> [Holding] {
+    static func install(_ t: Tool, _ f: Family, for account: String, profile: [String: Any]?, minted: [String: Minted]) throws -> [Holding] {
         switch t {
         case .claudeCode: return try ClaudeCode.install(f, profile: profile ?? [:])
         case .codex: return try CodexCLI.install(f)
-        case .hermes: return try Hermes.installToken(f, minted: minted)
+        case .hermes: try Hermes.install(f, for: account, minted: minted); return []
         case .omp: return try OMP.install(f)
+        }
+    }
+
+    static func remove(_ t: Tool, _ account: String, minted: [String: Minted]) throws -> [Holding] {
+        switch t {
+        case .claudeCode, .codex: throw ProviderError.other("\(t.name) holds one account; switch it to another instead")
+        case .hermes: return try Hermes.remove(account, minted: minted)
+        case .omp: return try OMP.remove(account)
         }
     }
 }

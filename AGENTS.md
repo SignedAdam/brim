@@ -23,11 +23,21 @@ brim switch <account> claude-code|codex|hermes|omp … --no-open [--json]
 brim switch <account> all --no-open      # every tool on this Mac that takes the account
 ```
 
+Claude Code and Codex hold one account, so a switch replaces it. Hermes and OMP hold several and pick between them themselves, so a switch adds the account and keeps the ones they have.
+
 Tools switch one after another. `--json` prints an array with one `{"tool", "account", "label", "provider", "ok", "error"}` per tool; progress lines and sign-in links then go to stderr.
 
-- If Brim already has a login for that account and tool, the switch is instant and prints `<Tool> → <label>`.
+- If Brim already has a login for that account and tool, the switch is instant and prints `<Tool> → <label>`, or `<Tool>: added <label>` for Hermes and OMP.
 - Otherwise Brim prints `Open this to sign <Tool> in as <label>:` and a sign-in link, then waits for the sign-in. Without `--no-open` Brim opens the link in the user's default browser instead.
-- Exit code 0 means every tool switched. Otherwise each failure prints `brim: switching <Tool> to <label> failed: <reason>` on stderr and leaves that tool as it was; the exit code is 1.
+- Exit code 0 means every tool switched. Otherwise each failure prints `brim: switching <Tool> to <label> failed: <reason>` (`adding <label> to <Tool>` for Hermes and OMP) on stderr and leaves that tool as it was; the exit code is 1.
+
+## Take an account out of Hermes or OMP
+
+```sh
+brim signout <account> hermes|omp|all [--json]
+```
+
+The other accounts stay. Brim parks the login, so `brim switch <account> <tool>` puts it back without a sign-in. The output is `<Tool>: removed <label>`, with the same JSON and exit codes as a switch. Taking out the last account leaves the tool with none for that provider.
 
 ## Finish a sign-in
 

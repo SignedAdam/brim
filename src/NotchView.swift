@@ -33,20 +33,21 @@ final class NotchModel: ObservableObject {
     @Published var hasNotch = true
     @Published var topInset: CGFloat = 0
     @Published var hoveredRow: String?
+    @Published var drag: RowDrag?
 
     static let wing: CGFloat = 66
     static let topRadius: CGFloat = 8
-    static let openWidth: CGFloat = 500
+    static let openWidth: CGFloat = 548
+    static let margin: CGFloat = 20
     static let rowHeight: CGFloat = 34
     static let flashHeight: CGFloat = 26
 
     var collapsedSize: CGSize { CGSize(width: notchWidth + 2 * (hasNotch ? Self.wing : Self.wing - 10), height: notchHeight) }
     var headerHeight: CGFloat { hasNotch || !open ? notchHeight : 32 }
 
-    func openSize(rows: Int, footer: Bool = false, logins: Int = 0) -> CGSize {
+    func openSize(rows: Int, footer: Bool = false) -> CGSize {
         var body = rows == 0 ? 64 : 14 + CGFloat(rows) * Self.rowHeight + 4
         if footer { body += 22 }
-        if logins > 0 { body += 6 + Logins.headerHeight + CGFloat(logins) * Logins.rowHeight }
         let header = hasNotch ? notchHeight : 32
         return CGSize(width: max(Self.openWidth, notchWidth + 2 * 100 + 2 * Self.topRadius), height: header + body)
     }
@@ -151,7 +152,7 @@ struct NotchView: View {
             Group {
                 if model.open {
                     HStack(spacing: 2) {
-                        AddMenu(onAdd: onAdd)
+                        AddMenu(onAdd: onAdd, disabled: store.accounts.filter(\.isHidden)) { store.setEnabled($0.id, true) }
                         IconButton(symbol: "arrow.clockwise", help: "Refresh now", spinning: store.refreshing) {
                             Task { await store.refresh() }
                         }
@@ -181,30 +182,40 @@ struct NotchView: View {
                     ColumnLabel(leadLabel).frame(width: Row.meterWidth, alignment: .leading)
                     ColumnLabel("Week").frame(width: Row.meterWidth, alignment: .leading).padding(.leading, Row.gap)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, NotchModel.margin)
                 .frame(height: 14, alignment: .bottom)
                 ForEach(rows) { a in
+                    let hovering = model.drag == nil ? model.hoveredRow == a.id : model.drag?.id == a.id
                     Row(account: a, usage: store.usage[a.id], now: store.now, lowBalance: store.settings.lowBalance,
-                        chips: store.chips(a), hovering: model.hoveredRow == a.id,
+                        chips: store.chips(a), hovering: hovering,
                         resetting: store.resetting.contains(a.id), resetFailure: store.resetFailure[a.id],
-                        onSwitch: { store.switchTool($0, to: a) }, onReset: { store.useReset(a) }, onSignIn: { onSignIn(a) })
+                        onChip: { store.use($0, for: a) }, onReset: { store.useReset(a) }, onSignIn: { onSignIn(a) })
+                        .padding(.horizontal, NotchModel.margin)
                         .frame(height: NotchModel.rowHeight)
-                        .padding(.horizontal, 16)
+                        .overlay(alignment: .leading) {
+                            Image(systemName: "line.3.horizontal").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(Theme.faint)
+                                .frame(width: NotchModel.margin).opacity(hovering ? 1 : 0).allowsHitTesting(false)
+                        }
+                        .overlay(alignment: .trailing) {
+                            MarginButton(symbol: "power", help: "Disable \(a.label): Brim stops checking and showing it until you enable it again. Tools keep their logins") {
+                                store.setEnabled(a.id, false)
+                            }
+                            .opacity(hovering && model.drag == nil ? 1 : 0)
+                        }
                         .contentShape(Rectangle())
                         .onHover { model.hoveredRow = $0 ? a.id : (model.hoveredRow == a.id ? nil : model.hoveredRow) }
                         .contextMenu {
+                            AccountMenu(store: store, account: a, list: rows)
+                            Divider()
                             Button("Refresh") { Task { await store.refresh() } }
                             Button("Settings…", action: onSettings)
-                            Divider()
-                            Button("Move Up") { store.shift(a.id, by: -1) }.disabled(rows.first?.id == a.id)
-                            Button("Move Down") { store.shift(a.id, by: 1) }.disabled(rows.last?.id == a.id)
-                            Divider()
-                            Button("Remove \(a.label)") { store.remove(a.id) }
                         }
+                        .modifier(Reorder(drag: $model.drag, id: a.id, ids: rows.map(\.id), pitch: NotchModel.rowHeight,
+                                          lift: Color(white: 0.13), inset: 4) { store.move(a.id, onto: $0) })
                 }
             }
             if let an = store.announcement {
-                Announced(item: an, now: store.now).frame(height: 18).padding(.horizontal, 16).padding(.top, 4)
+                Announced(item: an, now: store.now).frame(height: 18).padding(.horizontal, NotchModel.margin).padding(.top, 4)
             }
         }
     }
@@ -359,7 +370,7 @@ struct Row: View {
     var hovering = false
     var resetting = false
     var resetFailure: String?
-    var onSwitch: (Tool) -> Void = { _ in }
+    var onChip: (Chip) -> Void = { _ in }
     var onReset: () -> Void = {}
     var onSignIn: () -> Void = {}
     @State private var linkHover = false
@@ -375,13 +386,13 @@ struct Row: View {
                     HStack(spacing: 5) {
                         Text(account.label).font(Theme.ui(12.5, .semibold)).foregroundStyle(Theme.text).lineLimit(1).layoutPriority(1)
                         if let c = usage?.resetCredits, c > 0 {
-                            ResetCredits(count: c, about: resetAbout(c), busy: resetting, failure: resetFailure, onUse: onReset)
+                            ResetCredits(count: c, about: resetAbout(c), busy: resetting, failure: resetFailure, onUse: onReset).fixedSize()
                         }
                     }
                     Text(subtitle).font(Theme.ui(10)).foregroundStyle(Theme.faint).lineLimit(1)
                 }
                 Spacer(minLength: 6)
-                ToolChips(chips: chips, hovering: hovering, onSwitch: onSwitch).padding(.trailing, 10).layoutPriority(2)
+                ToolChips(chips: chips, hovering: hovering, onChip: onChip).padding(.trailing, 10).layoutPriority(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if let u = usage, u.needsAuth == true, account.source != .apiKey {
@@ -471,16 +482,19 @@ struct ResetCredits: View {
         .help(failure.map { "Reset failed: \($0). Hold to try again" } ?? about)
     }
 
+    private var resting: String { "\(count) reset\(count == 1 ? "" : "s")" }
+
     private var wording: String {
         if busy { return "Resetting" }
         if failed { return "Failed" }
         if hover || pressing { return "Reset?" }
-        return "\(count) reset\(count == 1 ? "" : "s")"
+        return resting
     }
 
     private var label: some View {
         ZStack(alignment: .leading) {
-            face("Resetting", solid: false).hidden()
+            face("Reset?", solid: false).hidden()
+            face(resting, solid: false).hidden()
             face(wording, solid: busy || (hover && !pressing))
                 .overlay(alignment: .leading) {
                     face(wording, solid: true)
@@ -625,11 +639,17 @@ struct EmptyState: View {
 
 struct AddMenu: View {
     var onAdd: (Provider) -> Void
+    var disabled: [Account] = []
+    var onEnable: (Account) -> Void = { _ in }
     var body: some View {
         Menu {
             Button("Add Claude Account…") { onAdd(.claude) }
             Button("Add ChatGPT Account…") { onAdd(.codex) }
             Button("Add OpenRouter Key…") { onAdd(.openrouter) }
+            if !disabled.isEmpty { Divider() }
+            ForEach(disabled) { a in
+                Button("Enable \(a.label) (\(a.provider.name))") { onEnable(a) }
+            }
         } label: {
             Image(systemName: "plus").font(.system(size: 10.5, weight: .semibold))
         }
@@ -665,6 +685,25 @@ struct IconButton: View {
     }
 }
 
+struct MarginButton: View {
+    let symbol: String
+    let help: String
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(hover ? Theme.bad : Theme.faint)
+                .frame(width: NotchModel.margin, height: NotchModel.rowHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(help)
+    }
+}
+
 struct Mark: View {
     let provider: Provider
     var tint: Color? = nil
@@ -691,14 +730,14 @@ struct Mark: View {
 struct ToolChips: View {
     let chips: [Chip]
     let hovering: Bool
-    let onSwitch: (Tool) -> Void
+    let onChip: (Chip) -> Void
 
     static let size: CGFloat = 22
 
     var body: some View {
         HStack(spacing: 5) {
             ForEach(chips) { c in
-                ToolChip(chip: c, shown: c.active || c.busy || hovering) { onSwitch(c.tool) }
+                ToolChip(chip: c, shown: c.active || c.busy || hovering) { onChip(c) }
             }
         }
         .animation(.easeOut(duration: 0.12), value: hovering)
@@ -717,18 +756,27 @@ struct ToolChip: View {
                 if chip.busy {
                     ProgressView().controlSize(.small).scaleEffect(0.7)
                 } else if shown {
+                    let armed = hover && chip.removes
                     ToolGlyph(tool: chip.tool)
-                        .saturation(chip.active ? 1 : 0)
-                        .opacity(chip.active ? 1 : hover ? 0.9 : 0.35)
+                        .saturation(chip.active && !armed ? 1 : 0)
+                        .opacity(armed ? 0.4 : chip.active ? 1 : hover ? 0.9 : 0.35)
+                        .overlay(alignment: .bottomTrailing) {
+                            if hover, chip.tool.multi {
+                                Image(systemName: armed ? "minus.circle.fill" : "plus.circle.fill")
+                                    .font(.system(size: 11, weight: .bold)).symbolRenderingMode(.palette)
+                                    .foregroundStyle(.black, armed ? Theme.bad : Theme.accent)
+                                    .offset(x: 3, y: 3)
+                            }
+                        }
                 }
             }
             .frame(width: ToolChips.size, height: ToolChips.size)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(chip.busy || chip.active || !shown)
+        .disabled(chip.busy || !shown || (chip.active && !chip.removes))
         .onHover { hover = $0 }
-        .help(chip.active ? "\(chip.tool.name) uses this account" : "Switch \(chip.tool.name) to this account")
+        .help(chip.help)
     }
 }
 
@@ -758,44 +806,4 @@ struct ToolGlyph: View {
     }()
 
     static let ompSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 120 90\" width=\"120\" height=\"90\">   <!-- Pi symbol with plugin connector -->   <!-- Horizontal bar -->   <rect x=\"10\" y=\"8\" width=\"100\" height=\"12\" rx=\"2\" fill=\"#fafafa\"/>   <!-- Left leg -->   <rect x=\"25\" y=\"20\" width=\"12\" height=\"62\" rx=\"2\" fill=\"#fafafa\"/>   <!-- Right leg -->   <rect x=\"75\" y=\"20\" width=\"12\" height=\"45\" rx=\"2\" fill=\"#fafafa\"/>   <!-- Plugin connector -->   <rect x=\"71\" y=\"55\" width=\"20\" height=\"16\" rx=\"3\" fill=\"#f97316\"/>   <rect x=\"76\" y=\"59\" width=\"3\" height=\"8\" rx=\"1\" fill=\"#0d0d0d\"/>   <rect x=\"82\" y=\"59\" width=\"3\" height=\"8\" rx=\"1\" fill=\"#0d0d0d\"/>   <!-- Decorative dots -->   <circle cx=\"18\" cy=\"14\" r=\"2\" fill=\"#f97316\" opacity=\"0.8\"/>   <circle cx=\"102\" cy=\"14\" r=\"2\" fill=\"#f97316\" opacity=\"0.8\"/> </svg> "
-}
-
-struct Logins: View {
-    @ObservedObject var store: Store
-    static let rowHeight: CGFloat = 22
-    static let headerHeight: CGFloat = 14
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack { ColumnLabel("Logins"); Spacer() }.frame(height: Self.headerHeight, alignment: .bottom)
-            ForEach(store.loginTools, id: \.self) { t in
-                HStack(spacing: 0) {
-                    Text(t.name).font(Theme.ui(11.5)).foregroundStyle(Theme.dim)
-                        .frame(width: 96, alignment: .leading)
-                    Menu {
-                        ForEach(store.visible.filter { $0.provider == store.loginProvider(t) }) { a in
-                            Button {
-                                store.switchTool(t, to: a)
-                            } label: {
-                                Text(store.loginLabel(t) == a.label ? "✓ \(a.label)" : a.label)
-                            }
-                            .disabled(store.loginLabel(t) == a.label)
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(store.isSwitching(t) ? "Switching…" : store.loginLabel(t))
-                                .font(Theme.ui(11.5, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                            Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(Theme.faint)
-                        }
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    Spacer()
-                }
-                .frame(height: Self.rowHeight)
-            }
-        }
-    }
 }

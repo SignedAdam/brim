@@ -1,6 +1,6 @@
 import Foundation
 
-let VERSION = "0.6.0"
+let VERSION = "0.7.0"
 
 enum Provider: String, Codable, CaseIterable {
     case claude, codex, openrouter

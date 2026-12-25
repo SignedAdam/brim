@@ -14,9 +14,14 @@ enum CLI {
                                     signed in as, and the logins Brim has parked
           brim switch <account> <tool>…|all [--no-open] [--json]
                                     sign tools (claude-code, codex, hermes, omp) in as <account>;
-                                    all = every tool here that takes it. The previous login is
-                                    parked, so switching back needs no new sign-in; --no-open
-                                    prints the sign-in link if one is needed
+                                    all = every tool here that takes it. Claude Code and Codex
+                                    hold one account: the previous login is parked, so switching
+                                    back needs no new sign-in. Hermes and OMP hold several: this
+                                    adds <account> next to the others. --no-open prints the
+                                    sign-in link if one is needed
+          brim signout <account> hermes|omp|all [--json]
+                                    take <account> out of Hermes or OMP and leave their other
+                                    accounts; its login is parked for the next brim switch
           brim reset <account> [--yes] [--json]
                                     use one of an account's banked limit resets (Claude or
                                     ChatGPT); asks first unless --yes. Can't be undone
@@ -31,7 +36,7 @@ enum CLI {
           brim add openrouter [--env VAR] [--label NAME]
                                     an OpenRouter key: from stdin, or tracked by env var name
           brim rename <account> <label>
-          brim hide <account>       leave it out of the notch and status; brim show brings it back
+          brim disable <account>    stop checking and showing it; brim enable brings it back
           brim remove <account>     <account> = label, email or id prefix
           brim alerts [-n N]        recent alerts, JSON lines
           brim install              run at login (LaunchAgent); brim uninstall
@@ -252,7 +257,7 @@ enum CLI {
             else { src.append(tools.isEmpty ? "no tool holds it" : "in " + tools.joined(separator: ", ")) }
             let p = parkedFor(a).map(\.name)
             if !p.isEmpty { src.append("parked for " + p.joined(separator: ", ")) }
-            print("\(a.id.prefix(8))  \(a.label)\(a.isHidden ? " (hidden)" : "")  \(a.provider.name) · \(a.email ?? "-") · \(src.joined(separator: ", "))")
+            print("\(a.id.prefix(8))  \(a.label)\(a.isHidden ? " (disabled)" : "")  \(a.provider.name) · \(a.email ?? "-") · \(src.joined(separator: ", "))")
         }
     }
 
@@ -282,6 +287,50 @@ enum CLI {
         }
     }
 
+    static func signOut(_ args: [String]) {
+        json = args.contains("--json")
+        let args = args.filter { !$0.hasPrefix("--") }
+        let usage = "usage: brim signout <account> \(Tool.allCases.filter(\.multi).map(\.rawValue).joined(separator: "|"))|all [--json]"
+        guard args.count >= 2 else { fail(usage, code: 2) }
+        let st = scanned()
+        let (all, holdings) = MainActor.assumeIsolated { (st.accounts, st.holdings) }
+        let found = matches(args[0], in: all)
+        guard !found.isEmpty else { fail("no account \(args[0])") }
+        var plan: [(tool: Tool, account: Account)] = []
+        for name in args.dropFirst() {
+            guard let tools = name == "all" ? Tool.allCases.filter(\.multi) : Tool(rawValue: name).map({ [$0] }) else { fail(usage, code: 2) }
+            for t in tools {
+                guard t.multi else { fail("\(t.name) holds one account; switch it to another instead") }
+                let held = found.filter { a in holdings.contains { $0.tool == t && $0.account != nil && $0.account == a.key } }
+                if held.isEmpty, name != "all" { fail("\(t.name) doesn't hold \(args[0])") }
+                if Set(held.map(\.provider)).count < held.count { ambiguous(args[0], held) }
+                for a in held where !plan.contains(where: { $0.tool == t && $0.account.id == a.id }) { plan.append((t, a)) }
+            }
+        }
+        guard !plan.isEmpty else { fail("neither Hermes nor OMP holds \(args[0])") }
+        change(plan, failed: { "removing \($1.label) from \($0.name)" }) { t, a in try await Switcher.remove(t, a) }
+    }
+
+    static func change(_ plan: [(tool: Tool, account: Account)], failed: (Tool, Account) -> String,
+                       _ act: @escaping (Tool, Account) async throws -> String) {
+        var results: [[String: Any]] = []
+        for (tool, a) in plan {
+            var r: [String: Any] = ["tool": tool.rawValue, "account": a.id, "label": a.label, "provider": a.provider.rawValue]
+            do {
+                say(try await_ { try await act(tool, a) })
+                r["ok"] = true
+            } catch {
+                FileHandle.standardError.write(Data("brim: \(failed(tool, a)) failed: \(error)\n".utf8))
+                r["ok"] = false
+                r["error"] = "\(error)"
+            }
+            results.append(r)
+        }
+        if results.contains(where: { $0["ok"] as? Bool == true }) { notify() }
+        if json { printJSON(results) }
+        if results.contains(where: { $0["ok"] as? Bool == false }) { exit(1) }
+    }
+
     static func switchTool(_ args: [String]) {
         let open = !args.contains("--no-open")
         json = args.contains("--json")
@@ -291,7 +340,7 @@ enum CLI {
         let st = scanned()
         let found = matches(args[0], in: MainActor.assumeIsolated { st.accounts })
         guard !found.isEmpty else { fail("no account \(args[0])") }
-        var plan: [(tool: Tool, account: String)] = []
+        var plan: [(tool: Tool, account: Account)] = []
         for name in args.dropFirst() {
             let all = name == "all"
             guard let tools = all ? Tool.allCases.filter(\.installed) : Tool(rawValue: name).map({ [$0] }) else { fail(usage, code: 2) }
@@ -299,40 +348,24 @@ enum CLI {
                 let fits = found.filter { t.providers.contains($0.provider) }
                 if fits.isEmpty, !all { fail("\(t.name) doesn't take \(Set(found.map(\.provider.name)).sorted().joined(separator: " or ")) accounts") }
                 if Set(fits.map(\.provider)).count < fits.count { ambiguous(args[0], fits) }
-                for a in fits where !plan.contains(where: { $0.tool == t && $0.account == a.id }) { plan.append((t, a.id)) }
+                for a in fits where !plan.contains(where: { $0.tool == t && $0.account.id == a.id }) { plan.append((t, a)) }
             }
         }
         guard !plan.isEmpty else { fail("no tool on this Mac takes \(args[0])") }
-        var results: [[String: Any]] = []
-        for (tool, id) in plan {
-            guard let a = accounts().first(where: { $0.id == id }) ?? found.first(where: { $0.id == id }) else { continue }
+        change(plan, failed: { $0.multi ? "adding \($1.label) to \($0.name)" : "switching \($0.name) to \($1.label)" }) { tool, a in
+            let a = accounts().first { $0.id == a.id } ?? a
             if Switcher.needsSignIn(tool, a) {
                 say(open ? "Opening your browser to sign \(tool.name) in as \(a.label)…" : "Open this to sign \(tool.name) in as \(a.label):")
             }
-            var r: [String: Any] = ["tool": tool.rawValue, "account": a.id, "label": a.label, "provider": a.provider.rawValue]
-            do {
-                let line = try await_ {
-                    try await Switcher.run(tool, to: a, open: open) {
-                        var all = accounts()
-                        guard let j = all.firstIndex(where: { $0.id == a.id }) else { return }
-                        all[j].source = .tool
-                        (all[j].accessToken, all[j].refreshToken, all[j].expiresAt) = (nil, nil, nil)
-                        JSON.save(all, Paths.accounts)
-                    }
-                }
-                say(line)
-                if let p = tool.pickup { say(p) }
-                r["ok"] = true
-            } catch {
-                FileHandle.standardError.write(Data("brim: switching \(tool.name) to \(a.label) failed: \(error)\n".utf8))
-                r["ok"] = false
-                r["error"] = "\(error)"
+            let line = try await Switcher.run(tool, to: a, open: open) {
+                var all = accounts()
+                guard let j = all.firstIndex(where: { $0.id == a.id }) else { return }
+                all[j].source = .tool
+                (all[j].accessToken, all[j].refreshToken, all[j].expiresAt) = (nil, nil, nil)
+                JSON.save(all, Paths.accounts)
             }
-            results.append(r)
+            return line + (tool.pickup.map { "\n\($0)" } ?? "")
         }
-        if results.contains(where: { $0["ok"] as? Bool == true }) { notify() }
-        if json { printJSON(results) }
-        if results.contains(where: { $0["ok"] as? Bool == false }) { exit(1) }
     }
 
     static func add(_ args: [String]) {
@@ -400,13 +433,13 @@ enum CLI {
         print("removed \(a.label)")
     }
 
-    static func setHidden(_ args: [String], _ hidden: Bool) {
-        guard let q = args.first else { print("usage: brim \(hidden ? "hide" : "show") <account>"); exit(2) }
+    static func setEnabled(_ args: [String], _ on: Bool) {
+        guard let q = args.first else { print("usage: brim \(on ? "enable" : "disable") <account>"); exit(2) }
         let st = MainActor.assumeIsolated { Store(load: true) }
         let a = account(q, in: MainActor.assumeIsolated { st.accounts })
-        if a.isHidden != hidden { MainActor.assumeIsolated { hidden ? st.hide(a.id) : st.restore(a.id) } }
+        if a.isHidden == on { MainActor.assumeIsolated { st.setEnabled(a.id, on) } }
         notify()
-        print(hidden ? "\(a.label) is hidden" : "\(a.label) is shown")
+        print("\(a.label) is \(on ? "enabled" : "disabled")")
     }
 
     static func reset(_ args: [String]) {

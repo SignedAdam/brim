@@ -65,35 +65,24 @@ final class Store: ObservableObject {
         installed = t
     }
 
-    var loginTools: [Tool] { [Tool.claudeCode, .hermes, .omp, .codex].filter { installed.contains($0) } }
-
-    func loginProvider(_ t: Tool) -> Provider { t == .codex ? .codex : .claude }
-
-    func loginLabel(_ t: Tool) -> String {
-        let here = holdings.filter { $0.tool == t && $0.provider == loginProvider(t) && $0.dead == nil }
-        if here.isEmpty { return "Not signed in" }
-        let keys = Set(here.map { $0.account ?? "?" })
-        guard keys.count == 1, let k = keys.first, k != "?" else { return keys.count > 1 ? "Mixed" : "Unknown account" }
-        return accounts.first { $0.key == k }?.label ?? here.first?.family.email ?? "Unknown account"
-    }
-
-    func isSwitching(_ t: Tool) -> Bool { switching.contains { $0.hasSuffix(":\(t.rawValue)") } }
-
     func chips(_ a: Account) -> [Chip] {
         guard let k = a.key else { return [] }
         return installed.filter { $0.providers.contains(a.provider) }.map { t in
             let here = holdings.filter { $0.tool == t && $0.provider == a.provider }
-            let mine = here.filter { $0.account == k }
-            let active = mine.contains { $0.dead == nil }
-            let dead = mine.first { $0.dead != nil }?.dead
-            let other = here.contains { $0.account == nil } ? "is signed in to an account Brim doesn't know" : nil
-            var help = t.name
-            if active { help += " · \(a.label)" } else { help += " · switch to \(a.label)" }
-            if let d = dead { help += "\nThis login is dead: \(d.prefix(90))" }
-            if !active, let o = other { help += "\nIt \(o.prefix(90))" }
-            if !active, let p = t.pickup { help += "\n\(p.prefix(1).uppercased() + p.dropFirst())" }
-            return Chip(tool: t, active: active, busy: switching.contains("\(a.id):\(t.rawValue)"),
-                        mine: active ? nil : dead, other: other, help: help)
+            let active = Switcher.holds(t, k, here)
+            var help: String
+            switch (t.multi, active) {
+            case (true, true):
+                help = "Remove \(a.label) from \(t.name)"
+                if !here.contains(where: { $0.account != k && $0.live }) { help += ", its only \(a.provider.name) account" }
+            case (true, false): help = "Add \(a.label) to \(t.name)"
+            case (false, true): help = "\(t.name) uses \(a.label)"
+            case (false, false): help = "Switch \(t.name) to \(a.label)" + (t.pickup.map { " (\($0))" } ?? "")
+            }
+            if !active, let d = here.first(where: { $0.account == k && $0.dead != nil })?.dead {
+                help += "\nThe login \(t.name) has for it is dead: \(d.prefix(90))"
+            }
+            return Chip(tool: t, active: active, busy: switching.contains("\(a.id):\(t.rawValue)"), help: help)
         }
     }
 
@@ -234,22 +223,25 @@ final class Store: ObservableObject {
         return false
     }
 
-    func switchTool(_ tool: Tool, to a: Account) {
+    func use(_ chip: Chip, for a: Account) {
+        let tool = chip.tool
         let k = "\(a.id):\(tool.rawValue)"
         guard !switching.contains(k) else { return }
         switching.insert(k)
-        if Switcher.needsSignIn(tool, a) {
+        let removing = chip.removes
+        if !removing, Switcher.needsSignIn(tool, a) {
             show(Flash(text: "Sign \(tool.name) in as \(a.label) in your browser", provider: a.provider), seconds: 30)
         }
         Task {
             do {
-                let line = try await Switcher.run(tool, to: a) { self.handOver(a.id) }
+                let line = removing ? try await Switcher.remove(tool, a)
+                    : try await Switcher.run(tool, to: a) { self.handOver(a.id) }
                 show(Flash(text: line + (tool.pickup.map { " · \($0)" } ?? ""), provider: a.provider, tone: .accent))
             } catch {
                 show(Flash(text: "\(tool.name): \(error)", provider: a.provider, tone: .warn), seconds: 10)
             }
-            switching.remove(k)
             await scan()
+            switching.remove(k)
         }
     }
 
@@ -348,17 +340,15 @@ final class Store: ObservableObject {
         a.source == .tool || (a.source == .apiKey && a.keyVar != nil)
     }
 
-    func restore(_ id: String) {
-        update(id) { $0.hidden = false }
-        Events.record(.account, "shown", account: accounts.first { $0.id == id })
-        Task { await refresh() }
-    }
-
-    func hide(_ id: String) {
-        update(id) { $0.hidden = true }
-        Events.record(.account, "hidden", account: accounts.first { $0.id == id })
-        usage[id] = nil
-        JSON.save(Array(usage.values), Paths.usage)
+    func setEnabled(_ id: String, _ on: Bool) {
+        update(id) { $0.hidden = on ? nil : true }
+        Events.record(.account, on ? "enabled" : "disabled", account: accounts.first { $0.id == id })
+        if on {
+            Task { await refresh() }
+        } else {
+            usage[id] = nil
+            JSON.save(Array(usage.values), Paths.usage)
+        }
     }
 
     func rename(_ id: String, to label: String) {
@@ -367,16 +357,10 @@ final class Store: ObservableObject {
         Events.record(.account, "renamed from \(old)", account: accounts.first { $0.id == id })
     }
 
-    func shift(_ id: String, by d: Int) {
-        let v = visible
-        guard let i = v.firstIndex(where: { $0.id == id }), v.indices.contains(i + d) else { return }
-        move(from: IndexSet(integer: i), to: d > 0 ? i + d + 1 : i + d)
-    }
-
-    func move(from: IndexSet, to: Int) {
-        var v = visible
-        v.move(fromOffsets: from, toOffset: to)
-        accounts = v + accounts.filter(\.isHidden)
+    func move(_ id: String, onto target: String) {
+        guard id != target, let from = accounts.firstIndex(where: { $0.id == id }),
+              let to = accounts.firstIndex(where: { $0.id == target }) else { return }
+        accounts.insert(accounts.remove(at: from), at: to)
         save()
     }
 
@@ -421,8 +405,8 @@ struct Chip: Identifiable, Equatable {
     var tool: Tool
     var active: Bool
     var busy: Bool
-    var mine: String?
-    var other: String?
     var help: String
     var id: String { tool.rawValue }
+    var removes: Bool { active && tool.multi }
+    var title: String { removes ? "Remove from \(tool.name)" : tool.multi ? "Add to \(tool.name)" : "Use in \(tool.name)" }
 }

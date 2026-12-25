@@ -131,7 +131,10 @@ final class NotchController {
             place()
         }
         if model.open {
-            if inside(open: true) {
+            if model.drag != nil, NSEvent.pressedMouseButtons & 1 == 1 {
+                closeTimer?.invalidate(); closeTimer = nil
+                NSCursor.closedHand.set()
+            } else if inside(open: true) {
                 closeTimer?.invalidate(); closeTimer = nil
                 NSCursor.arrow.set()
             } else if closeTimer == nil {
@@ -167,6 +170,7 @@ final class NotchController {
         closeTimer?.invalidate(); closeTimer = nil
         guard model.open else { return }
         model.open = false
+        model.drag = nil
         panel.ignoresMouseEvents = true
     }
 
